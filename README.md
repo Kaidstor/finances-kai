@@ -189,13 +189,16 @@ finances-kai reconcile --input statement.json --request REQ-2026-09 --apply --pl
 5. **Дубликаты** — совпадения с базой и внутри входного файла.
 6. **Пропущено** — `hold`, `personal`, `excluded`, `out_of_period`, `other_request`, `already_reimbursed`, `duplicate`.
 7. **Неоднозначности** — единый нумерованный список проблем для решения человеком.
-8. **Итоги** — точные суммы в минорных единицах по валютам (`purchases`, `refunds`, `netReimbursement = purchases - refunds`, `alreadyReimbursed`, `toMarkPaid`, `fxDiff` отдельно от `netReimbursement`).
+8. **Итоги** — точные суммы в минорных единицах по валютам (`purchases`, `refunds`, `netReimbursement = purchases - refunds`, `alreadyReimbursed`, `toMarkPaid`; знаковая курсовая разница `fxDiff` считается отдельно и не входит в `netReimbursement`).
 
-При наличии хотя бы одной неоднозначности `--apply` отказывает с кодом 2 (`kind: ambiguous`)
-и ничего не записывает. Передача `--plan-hash <sha256>` из превью защищает от
-дрейфа базы между просмотром отчёта и применением (`kind: conflict`). При частичном
-сбое записи в `applyResult` отдельно фиксируются подтверждённые, неизвестные и
-не начатые операции.
+Для `--apply` **обязателен** `--plan-hash <sha256>` из предварительного
+read-only отчёта: сначала просматривается diff, затем подтверждается конкретный
+план. При наличии возмещений (`reimbursements`) или заявок в строках операций
+обязательно указать заявку через `--request` / `requestId`. При любой
+неоднозначности (`kind: ambiguous`) или изменении плана/базы с момента превью
+(`kind: conflict`) `--apply` отказывает с кодом 2 и ничего не записывает. При
+частичном сбое записи в `applyResult` отдельно фиксируются подтверждённые,
+неизвестные и не начатые операции.
 
 ### Сводка
 

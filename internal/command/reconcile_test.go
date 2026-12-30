@@ -302,7 +302,13 @@ func TestReconcileApplyBlockedByAmbiguities(t *testing.T) {
 		},
 	})
 
-	code, stdout, _ := run(t, "reconcile", "--input", fixture, "--apply", "--json")
+	code, previewOut, _ := run(t, "reconcile", "--input", fixture, "--json")
+	if code != exit.OK {
+		t.Fatalf("preview failed: %d %s", code, previewOut)
+	}
+	preview := decodeReconcileReport(t, previewOut)
+
+	code, stdout, _ := run(t, "reconcile", "--input", fixture, "--apply", "--plan-hash", preview.PlanHash, "--json")
 	if code != exit.Tool {
 		t.Fatalf("ожидался код %d, получено %d: %s", exit.Tool, code, stdout)
 	}
@@ -429,7 +435,13 @@ func TestReconcileRerunIdempotency(t *testing.T) {
 		},
 	})
 
-	code, out1, stderr := run(t, "reconcile", "--input", fixture, "--apply", "--json")
+	code, previewOut1, _ := run(t, "reconcile", "--input", fixture, "--json")
+	if code != exit.OK {
+		t.Fatalf("preview 1 failed: %d %s", code, previewOut1)
+	}
+	p1 := decodeReconcileReport(t, previewOut1)
+
+	code, out1, stderr := run(t, "reconcile", "--input", fixture, "--apply", "--plan-hash", p1.PlanHash, "--json")
 	if code != exit.OK {
 		t.Fatalf("run 1 failed: %d %s %s", code, stderr, out1)
 	}
@@ -462,7 +474,7 @@ func TestReconcileRerunIdempotency(t *testing.T) {
 	}
 
 	srv.resetCounts()
-	code, out3, _ := run(t, "reconcile", "--input", fixture, "--apply", "--json")
+	code, out3, _ := run(t, "reconcile", "--input", fixture, "--apply", "--plan-hash", r2.PlanHash, "--json")
 	if code != exit.OK || srv.writeCount != 0 {
 		t.Fatalf("run 3 должен быть no-op: code=%d writes=%d", code, srv.writeCount)
 	}
@@ -570,7 +582,13 @@ func TestReconcilePartialApplyPreservesState(t *testing.T) {
 		},
 	})
 
-	code, stdout, _ := run(t, "reconcile", "--input", fixture, "--apply", "--json")
+	code, previewBefore, _ := run(t, "reconcile", "--input", fixture, "--json")
+	if code != exit.OK {
+		t.Fatalf("preview before partial apply failed: %d %s", code, previewBefore)
+	}
+	planBefore := decodeReconcileReport(t, previewBefore)
+
+	code, stdout, _ := run(t, "reconcile", "--input", fixture, "--apply", "--plan-hash", planBefore.PlanHash, "--json")
 	if code != exit.NotApplied {
 		t.Fatalf("ожидался код %d, получено %d: %s", exit.NotApplied, code, stdout)
 	}
@@ -606,5 +624,137 @@ func TestReconcilePartialApplyPreservesState(t *testing.T) {
 	if len(preview.Duplicates) != 1 || len(preview.Changes.Creates) != 2 || len(preview.Changes.MarkPaid) != 1 {
 		t.Errorf("повторное превью после частичного сбоя должно исключить PART-1: dup=%d creates=%d markPaid=%d",
 			len(preview.Duplicates), len(preview.Changes.Creates), len(preview.Changes.MarkPaid))
+	}
+}
+
+func TestReconcileApplyRequiresPlanHash(t *testing.T) {
+	tags, cps := testCatalog()
+	srv := newReconcileFakeServer(t, nil, tags, cps)
+
+	fixture := writeReconcileFixture(t, ReconcileInput{
+		RequestID:    "REQ-2026-09",
+		Period:       ReconcilePeriodInput{From: "2026-09-01", To: "2026-09-30"},
+		Counterparty: "Acme Corp",
+		Currency:     "USD",
+		Operations: []ReconcileOperation{
+			{RequestID: "REQ-2026-09", Date: "2026-09-05", Amount: "-10.00", Tag: "CloudHost"},
+		},
+	})
+
+	code, stdout, _ := run(t, "reconcile", "--input", fixture, "--apply", "--json")
+	if code != exit.Tool {
+		t.Fatalf("ожидался код %d, получено %d: %s", exit.Tool, code, stdout)
+	}
+	e := decode(t, stdout)
+	if e.Error == nil || e.Error.Kind != "usage" {
+		t.Fatalf("ожидался kind=usage, получено %+v", e.Error)
+	}
+	if srv.writeCount != 0 {
+		t.Fatalf("--apply без --plan-hash не должен писать (writeCount=%d)", srv.writeCount)
+	}
+}
+
+func TestReconcileRequiresRequestForReimbursementsAndRowScopes(t *testing.T) {
+	tags, cps := testCatalog()
+	srv := newReconcileFakeServer(t, nil, tags, cps)
+
+	reimbFixture := writeReconcileFixture(t, ReconcileInput{
+		Period:       ReconcilePeriodInput{From: "2026-09-01", To: "2026-09-30"},
+		Counterparty: "Acme Corp",
+		Currency:     "USD",
+		Reimbursements: []ReconcileReimbursement{
+			{PaymentID: "66666666-0000-0000-0000-000000000001"},
+		},
+	})
+	code, stdout, _ := run(t, "reconcile", "--input", reimbFixture, "--json")
+	if code != exit.Tool || decode(t, stdout).Error.Kind != "usage" {
+		t.Fatalf("reimbursements без заявки должны отказывать с usage: code=%d out=%s", code, stdout)
+	}
+
+	rowReqFixture := writeReconcileFixture(t, ReconcileInput{
+		Period:       ReconcilePeriodInput{From: "2026-09-01", To: "2026-09-30"},
+		Counterparty: "Acme Corp",
+		Currency:     "USD",
+		Operations: []ReconcileOperation{
+			{RequestID: "REQ-2026-09", Date: "2026-09-05", Amount: "-10.00", Tag: "CloudHost"},
+		},
+	})
+	code, stdout, _ = run(t, "reconcile", "--input", rowReqFixture, "--json")
+	if code != exit.Tool || decode(t, stdout).Error.Kind != "usage" {
+		t.Fatalf("per-row requestId без выбранной заявки должен отказывать с usage: code=%d out=%s", code, stdout)
+	}
+	if srv.writeCount != 0 {
+		t.Fatalf("ожидалось 0 записей, получено %d", srv.writeCount)
+	}
+}
+
+func TestReconcileReimbursementGuardsAndNoDoubleCount(t *testing.T) {
+	tags, cps := testCatalog()
+	acme, beta := cps[0], cps[1]
+	existing := []api.Payment{
+		{
+			ID: "77777777-0000-0000-0000-000000000001", Status: "unpaid",
+			Amount: "-25.00", Currency: "USD", Date: "2026-09-03 00:00:00",
+			Description: strPtr("Beta invoice"),
+			Tags:        []api.Tag{tags[0]}, Counterparties: []api.Counterparty{beta},
+		},
+		{
+			ID: "77777777-0000-0000-0000-000000000002", Status: "unpaid",
+			Amount: "-45.00", Currency: "USD", Date: "2026-09-04 00:00:00",
+			Description: strPtr("CloudHost [EXT-CONFLICT]"),
+			Tags:        []api.Tag{tags[0]}, Counterparties: []api.Counterparty{acme},
+		},
+		{
+			ID: "77777777-0000-0000-0000-000000000003", Status: "paid",
+			Amount: "-30.00", Currency: "USD", Date: "2026-09-05 00:00:00",
+			Description: strPtr("AI Tool [EXT-REIMB]"),
+			Tags:        []api.Tag{tags[2]}, Counterparties: []api.Counterparty{acme},
+		},
+	}
+	srv := newReconcileFakeServer(t, existing, tags, cps)
+
+	fixture := writeReconcileFixture(t, ReconcileInput{
+		RequestID:    "REQ-2026-09",
+		Period:       ReconcilePeriodInput{From: "2026-09-01", To: "2026-09-30"},
+		Counterparty: "Acme Corp",
+		Currency:     "USD",
+		Operations: []ReconcileOperation{
+			{ExternalID: "EXT-CONFLICT", RequestID: "REQ-2026-09", Date: "2026-09-04", Amount: "-45.00", Tag: "CloudHost"},
+			{ExternalID: "EXT-REIMB", RequestID: "REQ-2026-09", Date: "2026-09-05", Amount: "-30.00", Kind: "reimbursed"},
+			{ExternalID: "EXT-REIMB", RequestID: "REQ-2026-09", Date: "2026-09-05", Amount: "-30.00", Kind: "reimbursed"},
+			{RequestID: "REQ-2026-09", Date: "2026-09-06", Amount: "12.00", Kind: "reimbursed"},
+		},
+		Reimbursements: []ReconcileReimbursement{
+			{RequestID: "REQ-2026-09", PaymentID: "77777777-0000-0000-0000-000000000001"},
+			{RequestID: "REQ-2026-09", PaymentID: "77777777-0000-0000-0000-000000000002"},
+			{RequestID: "REQ-2026-09", PaymentID: "77777777-0000-0000-0000-000000000003"},
+		},
+	})
+
+	code, stdout, stderr := run(t, "reconcile", "--input", fixture, "--json")
+	if code != exit.OK {
+		t.Fatalf("preview failed: code=%d stderr=%s out=%s", code, stderr, stdout)
+	}
+	if srv.writeCount != 0 {
+		t.Fatalf("preview wrote %d times", srv.writeCount)
+	}
+	rep := decodeReconcileReport(t, stdout)
+
+	if len(rep.Changes.MarkPaid) != 0 {
+		t.Errorf("ни один конфликтный платёж не должен попасть в markPaid: %+v", rep.Changes.MarkPaid)
+	}
+
+	ambReasons := map[string]int{}
+	for _, a := range rep.Ambiguities {
+		ambReasons[a.Reason]++
+	}
+	if ambReasons["counterparty_mismatch"] != 1 ||
+		ambReasons["operation_and_reimbursement_conflict"] != 1 ||
+		ambReasons["sign_mismatch"] != 1 {
+		t.Errorf("неожиданные причины ambiguities: %+v", ambReasons)
+	}
+
+	if len(rep.TotalsByCurrency) != 1 || rep.TotalsByCurrency[0].AlreadyReimbursed != "30.00" || rep.TotalsByCurrency[0].Purchases != "45.00" {
+		t.Errorf("alreadyReimbursed не должен удваиваться при дубле externalId или пересечении с reimbursements: %+v", rep.TotalsByCurrency)
 	}
 }

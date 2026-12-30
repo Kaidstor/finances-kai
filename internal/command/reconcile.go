@@ -24,13 +24,13 @@ import (
 const reconcileHelp = `finances-kai reconcile --input <файл.json|-> [флаги] — сверка выписки с обязательным превью изменений
 
 По умолчанию работает строго в режиме чтения (dry-run): показывает diff-отчёт и не
-меняет данные в приложении. С флагом --apply применяет изменения, но при наличии
-любых неоднозначностей отказывает с кодом 2 и ничего не записывает. Флаг
---plan-hash фиксирует согласованный план из превью и запрещает запись при дрейфе.
+меняет данные в приложении. Для записи (--apply) обязателен --plan-hash <sha256>
+из предварительного отчёта: при наличии неоднозначностей или дрейфе базы запись
+отменяется с кодом 2.
 
-  finances-kai reconcile --input statement.json
+  finances-kai reconcile --input statement.json --request REQ-2026-09
   finances-kai reconcile --input statement.json --request REQ-2026-09 --json
-  finances-kai reconcile --input - --from 2026-09-01 --to 2026-09-30 --apply --plan-hash <sha256>`
+  finances-kai reconcile --input - --request REQ-2026-09 --from 2026-09-01 --to 2026-09-30 --apply --plan-hash <sha256>`
 
 const defaultFxDiffDescription = "Комиссия — курсовая разница"
 
@@ -286,6 +286,9 @@ func cmdReconcile(ctx context.Context, pr *output.Printer, args []string) error 
 	if expectedHash != "" && !*applyFlag {
 		return usageErr("--plan-hash используется только вместе с --apply")
 	}
+	if *applyFlag && expectedHash == "" {
+		return usageErr("для --apply обязателен --plan-hash <sha256> из предварительного отчёта (сначала запустите reconcile без --apply)")
+	}
 
 	input, err := readReconcileInput(*inputPath)
 	if err != nil {
@@ -295,6 +298,16 @@ func cmdReconcile(ctx context.Context, pr *output.Printer, args []string) error 
 	selectedRequest := strings.TrimSpace(input.RequestID)
 	if isSet(fs, "request") {
 		selectedRequest = strings.TrimSpace(*requestFlag)
+	}
+	if selectedRequest == "" && len(input.Reimbursements) > 0 {
+		return usageErr("для возмещений обязательно укажите заявку через --request или requestId в файле")
+	}
+	if selectedRequest == "" {
+		for _, op := range input.Operations {
+			if strings.TrimSpace(op.RequestID) != "" {
+				return usageErr("в операциях указаны заявки; выберите конкретную заявку через --request или requestId в файле")
+			}
+		}
 	}
 
 	from := strings.TrimSpace(input.Period.From)
@@ -776,7 +789,69 @@ func buildReconcilePlan(
 		}
 
 		if kind == "reimbursed" {
+			if minor >= 0 {
+				addAmbiguity(ReconcileAmbiguity{
+					Source:       "operation",
+					Line:         line,
+					ExternalID:   extID,
+					Date:         opDate,
+					Amount:       formatMinorUnits(minor),
+					Currency:     cur,
+					Description:  rawDesc,
+					Reason:       "sign_mismatch",
+					Details:      signMismatchDetails(kind, minor),
+					ActionNeeded: "проверьте знак суммы или тип операции kind",
+				})
+				continue
+			}
 			amtStr := formatMinorUnits(minor)
+			if extID != "" {
+				key := strings.ToLower(extID)
+				if firstLine, dup := seenBatchExtID[key]; dup {
+					expl := fmt.Sprintf("повтор externalId %s во входном файле (уже в строке #%d)", extID, firstLine)
+					addSkipped(ReconcileSkipped{
+						Source:      "operation",
+						Line:        line,
+						ExternalID:  extID,
+						Date:        opDate,
+						Amount:      amtStr,
+						Currency:    cur,
+						Description: rawDesc,
+						Reason:      "duplicate_in_batch",
+						Explanation: expl,
+					})
+					report.Duplicates = append(report.Duplicates, ReconcileDuplicate{
+						Source:          "batch",
+						ItemSource:      "operation",
+						Line:            line,
+						ExternalID:      extID,
+						Date:            opDate,
+						Amount:          amtStr,
+						Currency:        cur,
+						Description:     rawDesc,
+						DuplicateOfLine: firstLine,
+						Reason:          "duplicate_in_batch",
+					})
+					continue
+				}
+				seenBatchExtID[key] = line
+			}
+			var matchedExistingID string
+			alreadyCounted := false
+			if extID != "" {
+				var extMatches []existingPayment
+				for _, e := range existing {
+					if containsExternalID(deref(e.raw.Description), extID) || containsExternalID(deref(e.raw.Details), extID) {
+						extMatches = append(extMatches, e)
+					}
+				}
+				if len(extMatches) == 1 {
+					matchedExistingID = extMatches[0].raw.ID
+					alreadyCounted = countedAlreadyReimbursedID[matchedExistingID]
+					countedAlreadyReimbursedID[matchedExistingID] = true
+					matchedByRequest[matchedExistingID] = true
+				}
+			}
 			expl := firstNonEmpty(reasonNote, "операция помечена как уже возмещённая; не создаётся и не входит в к возмещению")
 			addSkipped(ReconcileSkipped{
 				Source:      "operation",
@@ -792,6 +867,7 @@ func buildReconcilePlan(
 			report.Reimbursements.AlreadyReimbursed = append(report.Reimbursements.AlreadyReimbursed, ReconcileReimbursementItem{
 				Source:      "operation",
 				Line:        line,
+				PaymentID:   matchedExistingID,
 				ExternalID:  extID,
 				Date:        opDate,
 				Amount:      amtStr,
@@ -801,18 +877,21 @@ func buildReconcilePlan(
 				Reason:      expl,
 			})
 			report.RequestLines = append(report.RequestLines, ReconcileRequestLine{
-				Line:         line,
-				ExternalID:   extID,
-				Kind:         kind,
-				State:        "already_reimbursed",
-				Date:         opDate,
-				Amount:       amtStr,
-				Currency:     cur,
-				Description:  rawDesc,
-				Tag:          strings.TrimSpace(op.Tag),
-				Counterparty: firstNonEmpty(strings.TrimSpace(op.Counterparty), report.Counterparty),
+				Line:              line,
+				ExternalID:        extID,
+				Kind:              kind,
+				State:             "already_reimbursed",
+				Date:              opDate,
+				Amount:            amtStr,
+				Currency:          cur,
+				Description:       rawDesc,
+				Tag:               strings.TrimSpace(op.Tag),
+				Counterparty:      firstNonEmpty(strings.TrimSpace(op.Counterparty), report.Counterparty),
+				ExistingPaymentID: matchedExistingID,
 			})
-			getAcc(cur).alreadyReimbursed += -minor
+			if !alreadyCounted {
+				getAcc(cur).alreadyReimbursed += -minor
+			}
 			continue
 		}
 
@@ -1395,6 +1474,23 @@ func buildReconcilePlan(
 			continue
 		}
 
+		if batchCPID != "" && !matched.cpIDs[batchCPID] {
+			addAmbiguity(ReconcileAmbiguity{
+				Source:       "reimbursement",
+				Line:         line,
+				ExternalID:   extID,
+				Date:         matched.date,
+				Amount:       matchedAmtStr,
+				Currency:     matched.currency,
+				Description:  matchedDesc,
+				Reason:       "counterparty_mismatch",
+				Details:      fmt.Sprintf("платёж %s не относится к контрагенту %s", shortID(matched.raw.ID), report.Counterparty),
+				CandidateIDs: []string{matched.raw.ID},
+				ActionNeeded: "проверьте paymentId или контрагента строки возмещения",
+			})
+			continue
+		}
+
 		if (hasAmount && (!matched.minorOK || matched.minor != rbMinor)) ||
 			(rbCur != "" && matched.currency != rbCur) {
 			addAmbiguity(ReconcileAmbiguity{
@@ -1476,6 +1572,23 @@ func buildReconcilePlan(
 				countedAlreadyReimbursedID[matched.raw.ID] = true
 				getAcc(matched.currency).alreadyReimbursed += -matched.minor
 			}
+			continue
+		}
+
+		if usedByOp[matched.raw.ID] {
+			addAmbiguity(ReconcileAmbiguity{
+				Source:       "reimbursement",
+				Line:         line,
+				ExternalID:   extID,
+				Date:         matched.date,
+				Amount:       matchedAmtStr,
+				Currency:     matched.currency,
+				Description:  matchedDesc,
+				Reason:       "operation_and_reimbursement_conflict",
+				Details:      fmt.Sprintf("платёж %s одновременно присутствует в operations (как неоплаченный к возмещению) и в reimbursements (к отметке paid)", shortID(matched.raw.ID)),
+				CandidateIDs: []string{matched.raw.ID},
+				ActionNeeded: "уберите строку из reimbursements или отметьте операцию как reimbursed, чтобы избежать двойного учёта",
+			})
 			continue
 		}
 
@@ -1874,6 +1987,7 @@ func computeReconcilePlanHash(r ReconcileReport) string {
 		Skipped          []ReconcileSkipped            `json:"skipped"`
 		Ambiguities      []ReconcileAmbiguity          `json:"ambiguities"`
 		TotalsByCurrency []ReconcileCurrencyTotal      `json:"totalsByCurrency"`
+		Summary          ReconcileSummary              `json:"summary"`
 	}
 	raw, _ := json.Marshal(planSnapshot{
 		RequestID:        r.RequestID,
@@ -1886,6 +2000,7 @@ func computeReconcilePlanHash(r ReconcileReport) string {
 		Skipped:          r.Skipped,
 		Ambiguities:      r.Ambiguities,
 		TotalsByCurrency: r.TotalsByCurrency,
+		Summary:          r.Summary,
 	})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
@@ -2298,6 +2413,8 @@ func signMismatchDetails(kind string, minor int64) string {
 	switch kind {
 	case "purchase":
 		return fmt.Sprintf("покупка (purchase) должна быть отрицательной, получено %s", amt)
+	case "reimbursed":
+		return fmt.Sprintf("возмещённая операция (reimbursed) должна быть отрицательной, получено %s", amt)
 	case "refund":
 		return fmt.Sprintf("возврат (refund) должен быть положительным, получено %s", amt)
 	default:
