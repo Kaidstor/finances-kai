@@ -757,4 +757,94 @@ func TestReconcileReimbursementGuardsAndNoDoubleCount(t *testing.T) {
 	if len(rep.TotalsByCurrency) != 1 || rep.TotalsByCurrency[0].AlreadyReimbursed != "30.00" || rep.TotalsByCurrency[0].Purchases != "45.00" {
 		t.Errorf("alreadyReimbursed не должен удваиваться при дубле externalId или пересечении с reimbursements: %+v", rep.TotalsByCurrency)
 	}
+	if len(rep.Reimbursements.AlreadyReimbursed) != 1 || rep.Summary.AlreadyReimbursed != 1 {
+		t.Errorf("один и тот же paid-платёж не должен дублироваться в Reimbursements.AlreadyReimbursed: len=%d summary=%d",
+			len(rep.Reimbursements.AlreadyReimbursed), rep.Summary.AlreadyReimbursed)
+	}
+}
+
+func TestReconcileReviewRegressions(t *testing.T) {
+	tags, cps := testCatalog()
+	acme, beta := cps[0], cps[1]
+	existing := []api.Payment{
+		{
+			ID: "88888888-0000-0000-0000-000000000001", Status: "unpaid",
+			Amount: "-20.00", Currency: "USD", Date: "2026-09-05 00:00:00",
+			Description: strPtr("CloudHost [EXT-UNPAID-REIMB]"),
+			Tags:        []api.Tag{tags[0]}, Counterparties: []api.Counterparty{acme},
+		},
+		{
+			ID: "88888888-0000-0000-0000-000000000002", Status: "unpaid",
+			Amount: "-55.00", Currency: "USD", Date: "2026-09-06 00:00:00",
+			Description: strPtr("Beta Cloud [EXT-OTHER-CP]"),
+			Tags:        []api.Tag{tags[0]}, Counterparties: []api.Counterparty{beta},
+		},
+		{
+			ID: "88888888-0000-0000-0000-000000000003", Status: "unpaid",
+			Amount: "-15.00", Currency: "USD", Date: "2026-09-07 00:00:00",
+			Description: strPtr("Acme DNS"),
+			Tags:        []api.Tag{tags[1]}, Counterparties: []api.Counterparty{acme},
+		},
+		{
+			ID: "88888888-0000-0000-0000-000000000004", Status: "paid",
+			Amount: "-3.25", Currency: "USD", Date: "2026-09-08 00:00:00",
+			Description: strPtr("Комиссия — курсовая разница [EXT-FX-PAID]"),
+			Tags:        []api.Tag{tags[3]}, Counterparties: []api.Counterparty{acme},
+		},
+	}
+	srv := newReconcileFakeServer(t, existing, tags, cps)
+
+	fixture := writeReconcileFixture(t, ReconcileInput{
+		RequestID:    "REQ-2026-09",
+		Period:       ReconcilePeriodInput{From: "2026-09-01", To: "2026-09-30"},
+		Counterparty: "Acme Corp",
+		Currency:     "USD",
+		Operations: []ReconcileOperation{
+			{ExternalID: "EXT-UNPAID-REIMB", RequestID: "REQ-2026-09", Date: "2026-09-05", Amount: "-20.00", Kind: "reimbursed"},
+			{ExternalID: "EXT-OTHER-CP", RequestID: "REQ-2026-09", Date: "2026-09-06", Amount: "-55.00", Tag: "CloudHost"},
+			{ExternalID: "EXT-FX-PAID", RequestID: "REQ-2026-09", Date: "2026-09-08", Amount: "-3.25", Kind: "fx_diff", Tag: "Комиссия"},
+		},
+		Reimbursements: []ReconcileReimbursement{
+			{RequestID: "REQ-2026-09", PaymentID: "88888888-0000-0000-0000-000000000003", Counterparty: "Beta LLC"},
+			{RequestID: "REQ-2026-09", PaymentID: "88888888-0000-0000-0000-000000000003", Tag: "CloudHost"},
+		},
+	})
+
+	code, stdout, stderr := run(t, "reconcile", "--input", fixture, "--json")
+	if code != exit.OK {
+		t.Fatalf("preview failed: code=%d stderr=%s out=%s", code, stderr, stdout)
+	}
+	if srv.writeCount != 0 {
+		t.Fatalf("preview wrote %d times", srv.writeCount)
+	}
+	rep := decodeReconcileReport(t, stdout)
+
+	ambReasons := map[string]int{}
+	for _, a := range rep.Ambiguities {
+		ambReasons[a.Reason]++
+	}
+	if ambReasons["status_mismatch"] != 1 || ambReasons["counterparty_mismatch"] != 2 || ambReasons["tag_mismatch"] != 1 {
+		t.Errorf("неожиданные ambiguities (ожидались status_mismatch=1, counterparty_mismatch=2, tag_mismatch=1): %+v", ambReasons)
+	}
+	if len(rep.Reimbursements.AlreadyReimbursed) != 0 {
+		t.Errorf("paid fx_diff и невалидный reimbursed не должны попадать в AlreadyReimbursed: %+v", rep.Reimbursements.AlreadyReimbursed)
+	}
+	if len(rep.TotalsByCurrency) != 1 || rep.TotalsByCurrency[0].FxDiff != "-3.25" || rep.TotalsByCurrency[0].AlreadyReimbursed != "0.00" || rep.TotalsByCurrency[0].NetReimbursement != "0.00" {
+		t.Errorf("paid fx_diff должен учитываться только в fxDiff: %+v", rep.TotalsByCurrency)
+	}
+
+	histFixture := writeReconcileFixture(t, ReconcileInput{
+		RequestID:    "REQ-2026-08",
+		Period:       ReconcilePeriodInput{From: "2026-08-01", To: "2026-08-31"},
+		Counterparty: "Acme Corp",
+		Currency:     "USD",
+	})
+	code, histOut, _ := run(t, "reconcile", "--input", histFixture, "--json")
+	if code != exit.OK {
+		t.Fatalf("historical preview failed: %d %s", code, histOut)
+	}
+	histRep := decodeReconcileReport(t, histOut)
+	if histRep.Period.OverlapWithExisting {
+		t.Errorf("исторический период до существующих платежей не должен давать overlapWithExisting=true: %+v", histRep.Period)
+	}
 }

@@ -529,7 +529,9 @@ func buildReconcilePlan(
 			report.Period.ExistingCountInPeriod++
 		}
 	}
-	report.Period.OverlapWithExisting = report.Period.ExistingLatest != "" && report.Period.ExistingLatest >= opts.from
+	report.Period.OverlapWithExisting = report.Period.ExistingEarliest != "" &&
+		report.Period.ExistingEarliest <= opts.to &&
+		report.Period.ExistingLatest >= opts.from
 
 	totalsMap := map[string]*currencyTotalsAcc{}
 	getAcc := func(cur string) *currencyTotalsAcc {
@@ -805,6 +807,44 @@ func buildReconcilePlan(
 				continue
 			}
 			amtStr := formatMinorUnits(minor)
+			var expectedCPID, expectedCPName string
+			if opCPQuery := strings.TrimSpace(op.Counterparty); opCPQuery != "" {
+				cpObj, err := cps.resolve(opCPQuery)
+				if err != nil {
+					addAmbiguity(ReconcileAmbiguity{
+						Source:       "operation",
+						Line:         line,
+						ExternalID:   extID,
+						Date:         opDate,
+						Amount:       amtStr,
+						Currency:     cur,
+						Description:  rawDesc,
+						Reason:       counterpartyErrReason(err),
+						Details:      err.Error(),
+						ActionNeeded: "укажите точное имя существующего контрагента",
+					})
+					continue
+				}
+				expectedCPID, expectedCPName = cpObj.ID, cpObj.Name
+			} else if strings.TrimSpace(input.Counterparty) != "" {
+				if batchCPErrReason != "" {
+					batchCPErrUsed = true
+					addAmbiguity(ReconcileAmbiguity{
+						Source:       "operation",
+						Line:         line,
+						ExternalID:   extID,
+						Date:         opDate,
+						Amount:       amtStr,
+						Currency:     cur,
+						Description:  rawDesc,
+						Reason:       batchCPErrReason,
+						Details:      batchCPErrMessage,
+						ActionNeeded: "укажите точное имя существующего контрагента",
+					})
+					continue
+				}
+				expectedCPID, expectedCPName = batchCPID, report.Counterparty
+			}
 			if extID != "" {
 				key := strings.ToLower(extID)
 				if firstLine, dup := seenBatchExtID[key]; dup {
@@ -841,12 +881,85 @@ func buildReconcilePlan(
 			if extID != "" {
 				var extMatches []existingPayment
 				for _, e := range existing {
+					if usedByOp[e.raw.ID] {
+						continue
+					}
 					if containsExternalID(deref(e.raw.Description), extID) || containsExternalID(deref(e.raw.Details), extID) {
 						extMatches = append(extMatches, e)
 					}
 				}
+				if len(extMatches) > 1 {
+					ids := make([]string, len(extMatches))
+					for j, m := range extMatches {
+						ids[j] = m.raw.ID
+					}
+					addAmbiguity(ReconcileAmbiguity{
+						Source:       "operation",
+						Line:         line,
+						ExternalID:   extID,
+						Date:         opDate,
+						Amount:       amtStr,
+						Currency:     cur,
+						Description:  rawDesc,
+						Reason:       "multiple_existing_matches",
+						Details:      fmt.Sprintf("externalId %s найден сразу в %d существующих платежах", extID, len(extMatches)),
+						CandidateIDs: ids,
+						ActionNeeded: "устраните дубликаты в базе или уточните сопоставление",
+					})
+					continue
+				}
 				if len(extMatches) == 1 {
-					matchedExistingID = extMatches[0].raw.ID
+					m := extMatches[0]
+					if m.raw.Status != "paid" {
+						addAmbiguity(ReconcileAmbiguity{
+							Source:       "operation",
+							Line:         line,
+							ExternalID:   extID,
+							Date:         opDate,
+							Amount:       amtStr,
+							Currency:     cur,
+							Description:  rawDesc,
+							Reason:       "status_mismatch",
+							Details:      fmt.Sprintf("платёж %s совпал по externalId %s, но имеет статус %q вместо paid", shortID(m.raw.ID), extID, m.raw.Status),
+							CandidateIDs: []string{m.raw.ID},
+							ActionNeeded: "проверьте статус платежа в базе или скорректируйте kind операции",
+						})
+						continue
+					}
+					if !m.minorOK || m.minor != minor || m.currency != cur {
+						addAmbiguity(ReconcileAmbiguity{
+							Source:       "operation",
+							Line:         line,
+							ExternalID:   extID,
+							Date:         opDate,
+							Amount:       amtStr,
+							Currency:     cur,
+							Description:  rawDesc,
+							Reason:       "external_id_mismatch",
+							Details:      fmt.Sprintf("платёж %s совпал по externalId %s, но отличается сумма/валюта: в базе %s %s, во входе %s %s", shortID(m.raw.ID), extID, m.raw.Amount, m.currency, amtStr, cur),
+							CandidateIDs: []string{m.raw.ID},
+							ActionNeeded: "проверьте сумму/валюту или externalId операции",
+						})
+						continue
+					}
+					if expectedCPID != "" && !matchPaymentCounterparty(m, expectedCPID) {
+						addAmbiguity(ReconcileAmbiguity{
+							Source:       "operation",
+							Line:         line,
+							ExternalID:   extID,
+							Date:         opDate,
+							Amount:       amtStr,
+							Currency:     cur,
+							Description:  rawDesc,
+							Reason:       "counterparty_mismatch",
+							Details:      fmt.Sprintf("платёж %s совпал по externalId %s, но не относится к контрагенту %s", shortID(m.raw.ID), extID, expectedCPName),
+							CandidateIDs: []string{m.raw.ID},
+							ActionNeeded: "проверьте контрагента или externalId операции",
+						})
+						continue
+					}
+					matchedExistingID = m.raw.ID
+					usedByOp[matchedExistingID] = true
 					alreadyCounted = countedAlreadyReimbursedID[matchedExistingID]
 					countedAlreadyReimbursedID[matchedExistingID] = true
 					matchedByRequest[matchedExistingID] = true
@@ -864,18 +977,6 @@ func buildReconcilePlan(
 				Reason:      "already_reimbursed",
 				Explanation: expl,
 			})
-			report.Reimbursements.AlreadyReimbursed = append(report.Reimbursements.AlreadyReimbursed, ReconcileReimbursementItem{
-				Source:      "operation",
-				Line:        line,
-				PaymentID:   matchedExistingID,
-				ExternalID:  extID,
-				Date:        opDate,
-				Amount:      amtStr,
-				Currency:    cur,
-				Description: rawDesc,
-				Status:      "paid",
-				Reason:      expl,
-			})
 			report.RequestLines = append(report.RequestLines, ReconcileRequestLine{
 				Line:              line,
 				ExternalID:        extID,
@@ -886,10 +987,22 @@ func buildReconcilePlan(
 				Currency:          cur,
 				Description:       rawDesc,
 				Tag:               strings.TrimSpace(op.Tag),
-				Counterparty:      firstNonEmpty(strings.TrimSpace(op.Counterparty), report.Counterparty),
+				Counterparty:      firstNonEmpty(expectedCPName, strings.TrimSpace(op.Counterparty), report.Counterparty),
 				ExistingPaymentID: matchedExistingID,
 			})
 			if !alreadyCounted {
+				report.Reimbursements.AlreadyReimbursed = append(report.Reimbursements.AlreadyReimbursed, ReconcileReimbursementItem{
+					Source:      "operation",
+					Line:        line,
+					PaymentID:   matchedExistingID,
+					ExternalID:  extID,
+					Date:        opDate,
+					Amount:      amtStr,
+					Currency:    cur,
+					Description: rawDesc,
+					Status:      "paid",
+					Reason:      expl,
+				})
 				getAcc(cur).alreadyReimbursed += -minor
 			}
 			continue
@@ -1113,6 +1226,22 @@ func buildReconcilePlan(
 					Details:      fmt.Sprintf("платёж %s совпал по externalId %s, но отличается сумма/валюта: в базе %s %s, во входе %s %s", shortID(m.raw.ID), op.extID, m.raw.Amount, m.currency, formatMinorUnits(op.minor), op.currency),
 					CandidateIDs: []string{m.raw.ID},
 					ActionNeeded: "проверьте сумму/валюту или externalId операции",
+				})
+				continue
+			}
+			if !matchPaymentCounterparty(m, op.cpID) {
+				addAmbiguity(ReconcileAmbiguity{
+					Source:       "operation",
+					Line:         op.line,
+					ExternalID:   op.extID,
+					Date:         op.date,
+					Amount:       formatMinorUnits(op.minor),
+					Currency:     op.currency,
+					Description:  op.description,
+					Reason:       "counterparty_mismatch",
+					Details:      fmt.Sprintf("платёж %s совпал по externalId %s, но отличается контрагент", shortID(m.raw.ID), op.extID),
+					CandidateIDs: []string{m.raw.ID},
+					ActionNeeded: "проверьте контрагента или externalId операции",
 				})
 				continue
 			}
@@ -1370,7 +1499,7 @@ func buildReconcilePlan(
 			continue
 		}
 
-		var rbTagID string
+		var rbTagID, rbTagName string
 		if tagQ := strings.TrimSpace(rb.Tag); tagQ != "" {
 			tObj, err := tags.resolve(tagQ)
 			if err != nil {
@@ -1388,10 +1517,10 @@ func buildReconcilePlan(
 				})
 				continue
 			}
-			rbTagID = tObj.ID
+			rbTagID, rbTagName = tObj.ID, tags.path(tObj)
 		}
 
-		var rbCPID string
+		var rbCPID, rbCPName string
 		if cpQ := strings.TrimSpace(rb.Counterparty); cpQ != "" {
 			cObj, err := cps.resolve(cpQ)
 			if err != nil {
@@ -1409,7 +1538,7 @@ func buildReconcilePlan(
 				})
 				continue
 			}
-			rbCPID = cObj.ID
+			rbCPID, rbCPName = cObj.ID, cObj.Name
 		} else if payQuery == "" && strings.TrimSpace(input.Counterparty) != "" {
 			if batchCPErrReason != "" {
 				batchCPErrUsed = true
@@ -1427,7 +1556,7 @@ func buildReconcilePlan(
 				})
 				continue
 			}
-			rbCPID = batchCPID
+			rbCPID, rbCPName = batchCPID, report.Counterparty
 		}
 
 		matched, amb := resolveReimbursementPayment(existing, rbResolveInput{
@@ -1474,7 +1603,11 @@ func buildReconcilePlan(
 			continue
 		}
 
-		if batchCPID != "" && !matched.cpIDs[batchCPID] {
+		if (batchCPID != "" && !matched.cpIDs[batchCPID]) || (rbCPID != "" && !matched.cpIDs[rbCPID]) {
+			wantCP := report.Counterparty
+			if rbCPID != "" && !matched.cpIDs[rbCPID] {
+				wantCP = rbCPName
+			}
 			addAmbiguity(ReconcileAmbiguity{
 				Source:       "reimbursement",
 				Line:         line,
@@ -1484,9 +1617,26 @@ func buildReconcilePlan(
 				Currency:     matched.currency,
 				Description:  matchedDesc,
 				Reason:       "counterparty_mismatch",
-				Details:      fmt.Sprintf("платёж %s не относится к контрагенту %s", shortID(matched.raw.ID), report.Counterparty),
+				Details:      fmt.Sprintf("платёж %s не относится к контрагенту %s", shortID(matched.raw.ID), wantCP),
 				CandidateIDs: []string{matched.raw.ID},
 				ActionNeeded: "проверьте paymentId или контрагента строки возмещения",
+			})
+			continue
+		}
+
+		if rbTagID != "" && !matched.tagIDs[rbTagID] {
+			addAmbiguity(ReconcileAmbiguity{
+				Source:       "reimbursement",
+				Line:         line,
+				ExternalID:   extID,
+				Date:         matched.date,
+				Amount:       matchedAmtStr,
+				Currency:     matched.currency,
+				Description:  matchedDesc,
+				Reason:       "tag_mismatch",
+				Details:      fmt.Sprintf("платёж %s не имеет тега %s", shortID(matched.raw.ID), rbTagName),
+				CandidateIDs: []string{matched.raw.ID},
+				ActionNeeded: "проверьте paymentId или тег строки возмещения",
 			})
 			continue
 		}
@@ -1556,21 +1706,23 @@ func buildReconcilePlan(
 				Reason:      "already_reimbursed",
 				Explanation: expl,
 			})
-			report.Reimbursements.AlreadyReimbursed = append(report.Reimbursements.AlreadyReimbursed, ReconcileReimbursementItem{
-				Source:      "reimbursement",
-				Line:        line,
-				PaymentID:   matched.raw.ID,
-				ExternalID:  extID,
-				Date:        matched.date,
-				Amount:      matchedAmtStr,
-				Currency:    matched.currency,
-				Description: matchedDesc,
-				Status:      "paid",
-				Reason:      expl,
-			})
-			if matched.minorOK && !countedAlreadyReimbursedID[matched.raw.ID] {
+			if !countedAlreadyReimbursedID[matched.raw.ID] {
 				countedAlreadyReimbursedID[matched.raw.ID] = true
-				getAcc(matched.currency).alreadyReimbursed += -matched.minor
+				report.Reimbursements.AlreadyReimbursed = append(report.Reimbursements.AlreadyReimbursed, ReconcileReimbursementItem{
+					Source:      "reimbursement",
+					Line:        line,
+					PaymentID:   matched.raw.ID,
+					ExternalID:  extID,
+					Date:        matched.date,
+					Amount:      matchedAmtStr,
+					Currency:    matched.currency,
+					Description: matchedDesc,
+					Status:      "paid",
+					Reason:      expl,
+				})
+				if matched.minorOK {
+					getAcc(matched.currency).alreadyReimbursed += -matched.minor
+				}
 			}
 			continue
 		}
@@ -1587,7 +1739,7 @@ func buildReconcilePlan(
 				Reason:       "operation_and_reimbursement_conflict",
 				Details:      fmt.Sprintf("платёж %s одновременно присутствует в operations (как неоплаченный к возмещению) и в reimbursements (к отметке paid)", shortID(matched.raw.ID)),
 				CandidateIDs: []string{matched.raw.ID},
-				ActionNeeded: "уберите строку из reimbursements или отметьте операцию как reimbursed, чтобы избежать двойного учёта",
+				ActionNeeded: "разделите создание строк заявки и закрытие оплат после возмещения на разные запуски или уберите дублирующую строку из reimbursements/operations",
 			})
 			continue
 		}
@@ -1706,6 +1858,47 @@ func recordMatchedOperation(
 ) {
 	amtStr := formatMinorUnits(op.minor)
 	if m.raw.Status == "paid" {
+		if op.kind == "fx_diff" {
+			expl := fmt.Sprintf("курсовая разница уже существует в базе (%s, статус paid)", shortID(m.raw.ID))
+			report.Skipped = append(report.Skipped, ReconcileSkipped{
+				Source:      "operation",
+				Line:        op.line,
+				ExternalID:  op.extID,
+				Date:        op.date,
+				Amount:      amtStr,
+				Currency:    op.currency,
+				Description: op.description,
+				Reason:      "duplicate",
+				Explanation: expl,
+			})
+			report.Duplicates = append(report.Duplicates, ReconcileDuplicate{
+				Source:            "existing",
+				ItemSource:        "operation",
+				Line:              op.line,
+				ExternalID:        op.extID,
+				Date:              op.date,
+				Amount:            amtStr,
+				Currency:          op.currency,
+				Description:       op.description,
+				ExistingPaymentID: m.raw.ID,
+				Reason:            "duplicate",
+			})
+			report.RequestLines = append(report.RequestLines, ReconcileRequestLine{
+				Line:              op.line,
+				ExternalID:        op.extID,
+				Kind:              op.kind,
+				State:             "existing_paid",
+				Date:              op.date,
+				Amount:            amtStr,
+				Currency:          op.currency,
+				Description:       op.description,
+				Tag:               op.tagName,
+				Counterparty:      op.cpName,
+				ExistingPaymentID: m.raw.ID,
+			})
+			addOpTotals(op)
+			return
+		}
 		expl := fmt.Sprintf("совпал с уже оплаченным платежом %s", shortID(m.raw.ID))
 		report.Skipped = append(report.Skipped, ReconcileSkipped{
 			Source:      "operation",
@@ -1717,18 +1910,6 @@ func recordMatchedOperation(
 			Description: op.description,
 			Reason:      "already_reimbursed",
 			Explanation: expl,
-		})
-		report.Reimbursements.AlreadyReimbursed = append(report.Reimbursements.AlreadyReimbursed, ReconcileReimbursementItem{
-			Source:      "operation",
-			Line:        op.line,
-			PaymentID:   m.raw.ID,
-			ExternalID:  op.extID,
-			Date:        op.date,
-			Amount:      amtStr,
-			Currency:    op.currency,
-			Description: op.description,
-			Status:      "paid",
-			Reason:      expl,
 		})
 		report.RequestLines = append(report.RequestLines, ReconcileRequestLine{
 			Line:              op.line,
@@ -1745,6 +1926,18 @@ func recordMatchedOperation(
 		})
 		if !countedAlreadyReimbursedID[m.raw.ID] {
 			countedAlreadyReimbursedID[m.raw.ID] = true
+			report.Reimbursements.AlreadyReimbursed = append(report.Reimbursements.AlreadyReimbursed, ReconcileReimbursementItem{
+				Source:      "operation",
+				Line:        op.line,
+				PaymentID:   m.raw.ID,
+				ExternalID:  op.extID,
+				Date:        op.date,
+				Amount:      amtStr,
+				Currency:    op.currency,
+				Description: op.description,
+				Status:      "paid",
+				Reason:      expl,
+			})
 			getAcc(op.currency).alreadyReimbursed += -op.minor
 		}
 		return

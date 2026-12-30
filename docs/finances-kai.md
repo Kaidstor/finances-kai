@@ -235,9 +235,9 @@ finances-kai export --forget аренда
 ## Сверка выписки (`reconcile`)
 
 ```bash
-finances-kai reconcile --input statement.json --request REQ-2026-09
+finances-kai reconcile --input statement.json --request REQ-2026-09 --from 2026-09-01 --to 2026-09-30
 finances-kai reconcile --input statement.json --request REQ-2026-09 --from 2026-09-01 --to 2026-09-30 --json
-finances-kai reconcile --input - --request REQ-2026-09 --apply --plan-hash <sha256>
+finances-kai reconcile --input statement.json --request REQ-2026-09 --from 2026-09-01 --to 2026-09-30 --apply --plan-hash <sha256>
 ```
 
 Команда принимает разобранный JSON выписки (`operations` и `reimbursements`,
@@ -254,7 +254,8 @@ finances-kai reconcile --input - --request REQ-2026-09 --apply --plan-hash <sha2
 `fxDiff` учитывается отдельно и исключена из `netReimbursement`).
 
 - Для `--apply` **обязателен** `--plan-hash <sha256>` из предварительного
-  read-only отчёта — запустить запись без предварительного превью нельзя.
+  read-only отчёта — запустить запись без предварительного превью нельзя. Флаги
+  `--request`, `--from` и `--to` при `--apply` должны совпадать с командой превью.
 - Если в файле есть `reimbursements` или per-row `requestId`, обязательно задать
   заявку через `--request` или корневой `requestId`.
 - Если найдена хотя бы одна неоднозначность, `--apply` ничего не пишет и выходит
@@ -262,9 +263,11 @@ finances-kai reconcile --input - --request REQ-2026-09 --apply --plan-hash <sha2
 - Если срез базы, суммы, период или набор строк изменились относительно
   `--plan-hash`, `--apply` отказывает с кодом 2 (`kind: conflict`) без записи.
 - При частичном сбое записи (`POST /api/payments` или многочанковый
-  `PATCH /api/payments/bulk-status`) отчёт сохраняет подтверждённые ID,
-  отдельно перечисляет `unknown` и `notStarted` и требует повторного read-only
-  превью до повторного запуска.
+  `PATCH /api/payments/bulk-status`) отчёт в JSON (`applyResult`) сохраняет
+  `confirmedCreates`/`confirmedMarkPaid`, отдельно фиксирует
+  `unknownCreates`/`unknownMarkPaid` и `notStartedCreates`/`notStartedMarkPaid`
+  (в stderr — «подтверждено», «неизвестно», «не начато») и требует повторного
+  read-only превью до повторного запуска.
 
 ## Вложения
 

@@ -47,7 +47,7 @@ finances-kai doctor                   # профиль, токен, связь
 |---|---|
 | 0 | сделано |
 | 1 | приложение ответило, но не применило (`kind: api`) — прочитай `message`, поправь поле; вслепую не повторяй |
-| 2 | аргументы, настройки, токен (`usage`, `config`, `auth`, `network`, `ambiguous`, `confirm`) — повтор без правки не поможет |
+| 2 | аргументы, настройки, токен (`usage`, `config`, `auth`, `network`, `ambiguous`, `conflict`, `confirm`) — повтор без правки не поможет |
 | 3 | не найдено (`not_found`): платёж, тег, контрагент, шаблон, профиль, набор; `export` за период без платежей |
 | 4 | приложение не ответило в срок (`timeout`) — читающую команду можно повторить; после `add`/`new` сначала проверь через `ls`, не создался ли платёж |
 | 130 | прервано |
@@ -135,9 +135,9 @@ expense и `ChatGPT` income) через `new` не разводятся ника
 отчётом:
 
 ```bash
-finances-kai reconcile --input statement.json --request REQ-2026-09
-finances-kai reconcile --input statement.json --request REQ-2026-09 --json
-finances-kai reconcile --input statement.json --request REQ-2026-09 --apply --plan-hash <sha256>
+finances-kai reconcile --input statement.json --request REQ-2026-09 --from 2026-09-01 --to 2026-09-30
+finances-kai reconcile --input statement.json --request REQ-2026-09 --from 2026-09-01 --to 2026-09-30 --json
+finances-kai reconcile --input statement.json --request REQ-2026-09 --from 2026-09-01 --to 2026-09-30 --apply --plan-hash <sha256>
 ```
 
 1. **Сначала всегда read-only превью** (без `--apply`): команда не отправляет ни
@@ -150,10 +150,14 @@ finances-kai reconcile --input statement.json --request REQ-2026-09 --apply --pl
 2. **Покажи отчёт пользователю** и разбери все пункты из раздела неоднозначностей
    до записи (правило про подтверждение из «Правил безопасности» действует и здесь).
 3. **Запись — только после согласования и строго с `--plan-hash`**: для `--apply`
-   флаг `--plan-hash <sha256>` из превью обязателен. Без `--plan-hash`, при любой
+   флаг `--plan-hash <sha256>` из превью обязателен, а `--request`/`--from`/`--to`
+   должны совпадать с командой превью. Без `--plan-hash`, при любой
    неоднозначности или при дрейфе базы `--apply` выйдет с кодом 2 и ничего не запишет.
-4. **При частичном сбое записи** не повторяй `--apply` вслепую: сначала прогони
-   read-only превью, чтобы сверить строки из `unknown` и исключить дубли.
+4. **При частичном сбое записи** не повторяй `--apply` вслепую: проверь в JSON
+   поля `applyResult` (`confirmedCreates`/`confirmedMarkPaid`,
+   `unknownCreates`/`unknownMarkPaid`, `notStartedCreates`/`notStartedMarkPaid`;
+   в stderr — «подтверждено», «неизвестно», «не начато») и сначала прогони
+   read-only превью, чтобы сверить неизвестные строки и исключить дубли.
 5. **После заведения** проверь в итогах `netReimbursement = purchases - refunds`
    (знаковая курсовая разница `fxDiff` исключена из `netReimbursement` и идёт
    отдельной колонкой) и сверь с оборотом выписки.
