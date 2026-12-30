@@ -25,6 +25,7 @@ const usage = `finances-kai — учёт доходов и расходов из
   edit <id> [поля]            изменить платёж
   rm <id>                     удалить платёж
   attach <id> <файл>…         приложить файлы (чеки, счета)
+  reconcile --input <файл>    сверка выписки с превью изменений (dry-run / --apply)
 
 Аналитика:
   stats [фильтры]             сводка по тегам за период
@@ -96,11 +97,12 @@ func Run(args []string) int {
 		"show": cmdShow,
 		"edit": cmdEdit,
 		"rm":   cmdRemove, "delete": cmdRemove,
-		"attach":   cmdAttach,
-		"stats":    cmdStats,
-		"forecast": cmdForecast,
-		"tags":     cmdTags,
-		"cp":       cmdCounterparties, "counterparties": cmdCounterparties,
+		"attach":    cmdAttach,
+		"reconcile": cmdReconcile,
+		"stats":     cmdStats,
+		"forecast":  cmdForecast,
+		"tags":      cmdTags,
+		"cp":        cmdCounterparties, "counterparties": cmdCounterparties,
 		"templates": cmdTemplates,
 		"export":    cmdExport,
 		"login":     cmdLogin,

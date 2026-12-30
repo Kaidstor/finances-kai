@@ -21,6 +21,7 @@ type cliError struct {
 	code int
 	kind string
 	err  error
+	data any
 	// printed — диагностику уже напечатал пакет flag или usage команды; в
 	// текстовом режиме второй раз её не печатаем.
 	printed bool
@@ -140,7 +141,12 @@ func fail(p *output.Printer, err error) int {
 		if errors.Is(err, api.ErrUnauthorized) {
 			msg += " — " + unauthorizedHint
 		}
-		p.Fail(code, kind, msg)
+		var ce *cliError
+		var data any
+		if errors.As(err, &ce) {
+			data = ce.data
+		}
+		p.FailWithData(code, kind, msg, data)
 		return code
 	}
 

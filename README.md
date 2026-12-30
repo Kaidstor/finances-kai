@@ -77,6 +77,7 @@ finances-kai login --url https://paytracker.ru --token-ref finances/API_TOKEN
 | `edit <id> [поля]` | изменить платёж |
 | `rm <id>` | удалить платёж |
 | `attach <id> <файл>…` | приложить чеки и счета |
+| `reconcile --input <файл>` | сверка выписки с read-only превью diff и опциональным `--apply` |
 | `stats [фильтры]` | сводка по тегам |
 | `forecast [--months N]` | прогноз по подпискам |
 | `tags`, `tags add <имя>` | теги |
@@ -121,7 +122,8 @@ finances-kai export --period year -o 2026.zip
 
 Предметные данные — в `data`, предупреждения — в `warning`. `kind`: `usage`,
 `config`, `auth`, `network`, `timeout`, `not_found`, `api`, `ambiguous`
-(имя подходит к нескольким), `confirm` (нужен `--yes`), `interrupted`.
+(имя подходит к нескольким или в `reconcile --apply` есть неразрешённые неоднозначности),
+`conflict` (план `reconcile` изменился с момента превью `--plan-hash`), `confirm` (нужен `--yes`), `interrupted`.
 
 | Код | Смысл |
 |---|---|
@@ -167,6 +169,33 @@ MIME-тип проставляется по расширению: сервер �
 `application/octet-stream`, который Go ставит по умолчанию, не принимает.
 
 Вложения попадают в архив `export` вместе со счетами.
+
+### Сверка выписки (`reconcile`)
+
+```bash
+finances-kai reconcile --input statement.json --request REQ-2026-09
+finances-kai reconcile --input statement.json --request REQ-2026-09 --json
+finances-kai reconcile --input statement.json --request REQ-2026-09 --apply --plan-hash <sha256>
+```
+
+По умолчанию `reconcile` работает строго в режиме **read-only (`dry-run`)** и не
+выполняет ни одного записывающего запроса (`POST`/`PATCH`/`PUT`/`DELETE`).
+Предварительный diff-отчёт включает 8 разделов:
+
+1. **Период** — запрошенные границы, крайние даты платежей в базе и признак пересечения.
+2. **Что изменится** — планируемые создания (`status: unpaid`) и отметки `unpaid -> paid`.
+3. **Строки заявки** — уже существующие неоплаченные, планируемые и уже возмещённые.
+4. **Возмещения** — уже возмещённые отдельно, целевые к `paid` и список не затронутых неоплаченных платежей в периоде.
+5. **Дубликаты** — совпадения с базой и внутри входного файла.
+6. **Пропущено** — `hold`, `personal`, `excluded`, `out_of_period`, `other_request`, `already_reimbursed`, `duplicate`.
+7. **Неоднозначности** — единый нумерованный список проблем для решения человеком.
+8. **Итоги** — точные суммы в минорных единицах по валютам (`purchases`, `refunds`, `netReimbursement = purchases - refunds`, `alreadyReimbursed`, `toMarkPaid`, `fxDiff` отдельно от `netReimbursement`).
+
+При наличии хотя бы одной неоднозначности `--apply` отказывает с кодом 2 (`kind: ambiguous`)
+и ничего не записывает. Передача `--plan-hash <sha256>` из превью защищает от
+дрейфа базы между просмотром отчёта и применением (`kind: conflict`). При частичном
+сбое записи в `applyResult` отдельно фиксируются подтверждённые, неизвестные и
+не начатые операции.
 
 ### Сводка
 

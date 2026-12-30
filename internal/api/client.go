@@ -168,6 +168,39 @@ func (c *Client) UpdatePayment(ctx context.Context, id string, p UpdatePayment) 
 	return out, c.do(ctx, http.MethodPatch, "/api/payments/"+url.PathEscape(id), p, &out)
 }
 
+// Сервер ограничивает bulkUpdatePaymentStatusSchema максимумом в 500 ID за запрос.
+const bulkStatusChunkLimit = 500
+
+func (c *Client) BulkUpdatePaymentStatus(ctx context.Context, ids []string, status string) (BulkStatusResponse, error) {
+	out := BulkStatusResponse{UpdatedIDs: []string{}, Status: status}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	for i := 0; i < len(ids); i += bulkStatusChunkLimit {
+		end := min(i+bulkStatusChunkLimit, len(ids))
+		var chunk BulkStatusResponse
+		err := c.do(ctx, http.MethodPatch, "/api/payments/bulk-status",
+			BulkStatusRequest{IDs: ids[i:end], Status: status}, &chunk)
+		if err != nil {
+			notStarted := []string{}
+			if end < len(ids) {
+				notStarted = append(notStarted, ids[end:]...)
+			}
+			return out, &BulkStatusPartialError{
+				ConfirmedIDs:  append([]string{}, out.UpdatedIDs...),
+				UnknownIDs:    append([]string{}, ids[i:end]...),
+				NotStartedIDs: notStarted,
+				Err:           err,
+			}
+		}
+		out.UpdatedIDs = append(out.UpdatedIDs, chunk.UpdatedIDs...)
+		if chunk.Status != "" {
+			out.Status = chunk.Status
+		}
+	}
+	return out, nil
+}
+
 func (c *Client) PaymentFiles(ctx context.Context, paymentID string) ([]PaymentFile, error) {
 	var out []PaymentFile
 	return out, c.do(ctx, http.MethodGet,
