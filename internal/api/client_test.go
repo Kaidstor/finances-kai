@@ -147,3 +147,133 @@ func TestExportErrorEnvelope(t *testing.T) {
 		t.Fatalf("ожидалась ошибка сервера, получено %v", err)
 	}
 }
+
+func TestBulkUpdatePaymentStatus(t *testing.T) {
+	var calls []BulkStatusRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch || r.URL.Path != "/api/payments/bulk-status" {
+			t.Errorf("неожиданный запрос %s %s", r.Method, r.URL.Path)
+		}
+		var req BulkStatusRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		calls = append(calls, req)
+		json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"data":    BulkStatusResponse{UpdatedIDs: req.IDs, Status: req.Status},
+		})
+	}))
+	defer srv.Close()
+
+	ids := make([]string, bulkStatusChunkLimit+1)
+	for i := range ids {
+		ids[i] = "p-" + strings.Repeat("0", 4)
+	}
+	ids[0] = "p-first"
+	ids[len(ids)-1] = "p-last"
+
+	resp, err := New(srv.URL, "t").BulkUpdatePaymentStatus(context.Background(), ids, "paid")
+	if err != nil {
+		t.Fatalf("BulkUpdatePaymentStatus: %v", err)
+	}
+	if len(calls) != 2 || len(calls[0].IDs) != bulkStatusChunkLimit || len(calls[1].IDs) != 1 {
+		t.Fatalf("ожидалось 2 чанка (%d + 1), получено %d", bulkStatusChunkLimit, len(calls))
+	}
+	if calls[0].Status != "paid" || calls[1].Status != "paid" || calls[1].IDs[0] != "p-last" {
+		t.Errorf("неожиданное тело чанков: %+v / %+v", calls[0].Status, calls[1])
+	}
+	if resp.Status != "paid" || len(resp.UpdatedIDs) != len(ids) || resp.UpdatedIDs[0] != "p-first" || resp.UpdatedIDs[len(resp.UpdatedIDs)-1] != "p-last" {
+		t.Errorf("неожиданный ответ: status=%q len=%d", resp.Status, len(resp.UpdatedIDs))
+	}
+}
+
+func TestBulkUpdatePaymentStatusPartialFailure(t *testing.T) {
+	attempt := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempt++
+		var req BulkStatusRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		if attempt == 2 {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]any{"success": false, "error": "chunk 2 failed"})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"data":    BulkStatusResponse{UpdatedIDs: req.IDs, Status: req.Status},
+		})
+	}))
+	defer srv.Close()
+
+	ids := make([]string, bulkStatusChunkLimit*2+1)
+	for i := range ids {
+		ids[i] = "p-" + strings.Repeat("x", 4)
+	}
+	ids[0] = "p-c1-first"
+	ids[bulkStatusChunkLimit] = "p-c2-first"
+	ids[len(ids)-1] = "p-c3-last"
+
+	resp, err := New(srv.URL, "t").BulkUpdatePaymentStatus(context.Background(), ids, "paid")
+	if err == nil {
+		t.Fatal("ожидалась ошибка на втором чанке")
+	}
+	if len(resp.UpdatedIDs) != bulkStatusChunkLimit || resp.UpdatedIDs[0] != "p-c1-first" {
+		t.Errorf("подтверждённые ID первого чанка потеряны: len=%d", len(resp.UpdatedIDs))
+	}
+	var partial *BulkStatusPartialError
+	if !errors.As(err, &partial) {
+		t.Fatalf("ожидался BulkStatusPartialError, получено %T: %v", err, err)
+	}
+	if len(partial.ConfirmedIDs) != bulkStatusChunkLimit ||
+		len(partial.UnknownIDs) != bulkStatusChunkLimit || partial.UnknownIDs[0] != "p-c2-first" ||
+		len(partial.NotStartedIDs) != 1 || partial.NotStartedIDs[0] != "p-c3-last" {
+		t.Errorf("разбиение частичного отказа неверное: confirmed=%d unknown=%d notStarted=%d",
+			len(partial.ConfirmedIDs), len(partial.UnknownIDs), len(partial.NotStartedIDs))
+	}
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError {
+		t.Errorf("Unwrap должен сохранять исходную *api.Error: %v", err)
+	}
+}
+
+func TestBulkUpdatePaymentStatusPreservesPriorUnconfirmedOnChunkError(t *testing.T) {
+	attempt := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempt++
+		var req BulkStatusRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		if attempt == 1 {
+			json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    BulkStatusResponse{UpdatedIDs: req.IDs[1:], Status: req.Status},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(map[string]any{"success": false, "error": "chunk 2 failed"})
+	}))
+	defer srv.Close()
+
+	ids := make([]string, bulkStatusChunkLimit+1)
+	for i := range ids {
+		ids[i] = "p-mid"
+	}
+	ids[0] = "p-omitted-in-c1"
+	ids[len(ids)-1] = "p-c2-only"
+
+	resp, err := New(srv.URL, "t").BulkUpdatePaymentStatus(context.Background(), ids, "paid")
+	if err == nil {
+		t.Fatal("ожидалась ошибка на втором чанке")
+	}
+	var partial *BulkStatusPartialError
+	if !errors.As(err, &partial) {
+		t.Fatalf("ожидался BulkStatusPartialError, получено %T", err)
+	}
+	if len(resp.UpdatedIDs) != bulkStatusChunkLimit-1 || len(partial.ConfirmedIDs) != bulkStatusChunkLimit-1 {
+		t.Errorf("confirmed=%d, want %d", len(partial.ConfirmedIDs), bulkStatusChunkLimit-1)
+	}
+	if len(partial.UnknownIDs) != 2 || partial.UnknownIDs[0] != "p-omitted-in-c1" || partial.UnknownIDs[1] != "p-c2-only" {
+		t.Errorf("пропущенный сервером ID из 1-го чанка потерян из UnknownIDs: %v", partial.UnknownIDs)
+	}
+}

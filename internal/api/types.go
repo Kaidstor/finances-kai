@@ -138,3 +138,25 @@ type CreateCounterparty struct {
 	Type string  `json:"type"`
 	Icon *string `json:"icon,omitempty"`
 }
+
+type BulkStatusRequest struct {
+	IDs    []string `json:"ids"`
+	Status string   `json:"status"`
+}
+
+type BulkStatusResponse struct {
+	UpdatedIDs []string `json:"updatedIds"`
+	Status     string   `json:"status"`
+}
+
+// BulkStatusPartialError сохраняет разбиение на подтверждённые, неизвестные
+// (упавший чанк в полёте) и не начатые ID при отказе многочанкового обновления.
+type BulkStatusPartialError struct {
+	ConfirmedIDs  []string
+	UnknownIDs    []string
+	NotStartedIDs []string
+	Err           error
+}
+
+func (e *BulkStatusPartialError) Error() string { return e.Err.Error() }
+func (e *BulkStatusPartialError) Unwrap() error { return e.Err }

@@ -83,6 +83,7 @@ finances-kai login --url https://paytracker.ru --token-ref finances/API_TOKEN
 | `edit <id> [поля]` | изменить платёж |
 | `rm <id>` | удалить платёж |
 | `attach <id> <файл>…` | приложить чеки и счета |
+| `reconcile --input <файл>` | сверка выписки с read-only превью изменений |
 | `stats [фильтры]` | сводка по тегам |
 | `forecast [--months N]` | прогноз по подпискам |
 | `tags`, `tags add` | теги |
@@ -113,8 +114,9 @@ stdout один конверт; отказ приходит тем же конв
 `exit` дублирует код выхода — для запуска фоном, когда результат читают из
 файла. Предупреждения (токен файлом, частично загруженные вложения) — в
 `warning`, код они не меняют. `kind`: `usage`, `config`, `auth`, `network`,
-`timeout`, `not_found`, `api`, `ambiguous` (имя подходит к нескольким),
-`confirm` (нужен `--yes`), `interrupted`.
+`timeout`, `not_found`, `api`, `ambiguous` (имя подходит к нескольким или в
+`reconcile --apply` есть неоднозначности), `conflict` (план `reconcile` изменился
+с момента превью `--plan-hash`), `confirm` (нужен `--yes`), `interrupted`.
 
 | Код | Смысл |
 |---|---|
@@ -229,6 +231,43 @@ finances-kai export --forget аренда
 Имя файла приходит от сервера и содержит границы периода
 (`invoices_01.01.2026-31.03.2026.zip`), поэтому выгрузки за разные периоды не
 затирают друг друга.
+
+## Сверка выписки (`reconcile`)
+
+```bash
+finances-kai reconcile --input statement.json --request REQ-2026-09 --from 2026-09-01 --to 2026-09-30
+finances-kai reconcile --input statement.json --request REQ-2026-09 --from 2026-09-01 --to 2026-09-30 --json
+finances-kai reconcile --input statement.json --request REQ-2026-09 --from 2026-09-01 --to 2026-09-30 --apply --plan-hash <sha256>
+```
+
+Команда принимает разобранный JSON выписки (`operations` и `reimbursements`,
+например по контрагенту `Acme Corp` и тегам `CloudHost`, `DNSPro`, `AI Tool`) и
+по умолчанию работает строго в **read-only режиме (`dry-run`)**: в приложение
+уходят только `GET`-запросы.
+
+Предварительный diff-отчёт (текстом и в `--json`) содержит все 8 разделов:
+период и пересечение с базой, планируемые создания (`unpaid`) и переводы
+`unpaid -> paid`, строки заявки, возмещения (включая список не затронутых
+неоплаченных платежей других заявок), дубликаты, пропущенные строки с причинами,
+единый нумерованный список неоднозначностей и точные итоги по валютам в
+минорных единицах (`int64`, без ошибок `float64`; знаковая курсовая разница
+`fxDiff` учитывается отдельно и исключена из `netReimbursement`).
+
+- Для `--apply` **обязателен** `--plan-hash <sha256>` из предварительного
+  read-only отчёта — запустить запись без предварительного превью нельзя. Флаги
+  `--request`, `--from` и `--to` при `--apply` должны совпадать с командой превью.
+- Если в файле есть `reimbursements` или per-row `requestId`, обязательно задать
+  заявку через `--request` или корневой `requestId`.
+- Если найдена хотя бы одна неоднозначность, `--apply` ничего не пишет и выходит
+  с кодом 2 (`kind: ambiguous`).
+- Если срез базы, суммы, период или набор строк изменились относительно
+  `--plan-hash`, `--apply` отказывает с кодом 2 (`kind: conflict`) без записи.
+- При частичном сбое записи (`POST /api/payments` или многочанковый
+  `PATCH /api/payments/bulk-status`) отчёт в JSON (`applyResult`) сохраняет
+  `confirmedCreates`/`confirmedMarkPaid`, отдельно фиксирует
+  `unknownCreates`/`unknownMarkPaid` и `notStartedCreates`/`notStartedMarkPaid`
+  (в stderr — «подтверждено», «неизвестно», «не начато») и требует повторного
+  read-only превью до повторного запуска.
 
 ## Вложения
 

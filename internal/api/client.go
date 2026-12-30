@@ -168,6 +168,53 @@ func (c *Client) UpdatePayment(ctx context.Context, id string, p UpdatePayment) 
 	return out, c.do(ctx, http.MethodPatch, "/api/payments/"+url.PathEscape(id), p, &out)
 }
 
+// Сервер ограничивает bulkUpdatePaymentStatusSchema максимумом в 500 ID за запрос.
+const bulkStatusChunkLimit = 500
+
+func (c *Client) BulkUpdatePaymentStatus(ctx context.Context, ids []string, status string) (BulkStatusResponse, error) {
+	out := BulkStatusResponse{UpdatedIDs: []string{}, Status: status}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var priorUnconfirmed []string
+	for i := 0; i < len(ids); i += bulkStatusChunkLimit {
+		end := min(i+bulkStatusChunkLimit, len(ids))
+		sent := ids[i:end]
+		var chunk BulkStatusResponse
+		err := c.do(ctx, http.MethodPatch, "/api/payments/bulk-status",
+			BulkStatusRequest{IDs: sent, Status: status}, &chunk)
+		if err != nil {
+			unknown := make([]string, 0, len(priorUnconfirmed)+len(sent))
+			unknown = append(unknown, priorUnconfirmed...)
+			unknown = append(unknown, sent...)
+			notStarted := []string{}
+			if end < len(ids) {
+				notStarted = append(notStarted, ids[end:]...)
+			}
+			return out, &BulkStatusPartialError{
+				ConfirmedIDs:  append([]string{}, out.UpdatedIDs...),
+				UnknownIDs:    unknown,
+				NotStartedIDs: notStarted,
+				Err:           err,
+			}
+		}
+		confirmedInChunk := make(map[string]bool, len(chunk.UpdatedIDs))
+		for _, id := range chunk.UpdatedIDs {
+			confirmedInChunk[id] = true
+		}
+		for _, id := range sent {
+			if !confirmedInChunk[id] {
+				priorUnconfirmed = append(priorUnconfirmed, id)
+			}
+		}
+		out.UpdatedIDs = append(out.UpdatedIDs, chunk.UpdatedIDs...)
+		if chunk.Status != "" {
+			out.Status = chunk.Status
+		}
+	}
+	return out, nil
+}
+
 func (c *Client) PaymentFiles(ctx context.Context, paymentID string) ([]PaymentFile, error) {
 	var out []PaymentFile
 	return out, c.do(ctx, http.MethodGet,

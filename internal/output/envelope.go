@@ -84,10 +84,15 @@ func (p *Printer) Emitted() bool { return p.emitted }
 // читать два потока, чтобы понять исход. Только для режима JSON — текстовый
 // отказ печатает вызывающий.
 func (p *Printer) Fail(code int, kind, message string) {
+	p.FailWithData(code, kind, message, nil)
+}
+
+func (p *Printer) FailWithData(code int, kind, message string, data any) {
 	p.encode(Envelope{
 		V:       SchemaVersion,
 		Command: p.Command,
 		Exit:    code,
+		Data:    data,
 		Warning: p.warnings,
 		Error:   &Failure{Kind: kind, Message: message},
 	})
